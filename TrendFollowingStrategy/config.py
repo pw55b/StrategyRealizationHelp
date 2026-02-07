@@ -1,173 +1,139 @@
-"""
-MA20趋势跟踪策略配置文件
-包含所有参数配置和交易品种设置
-"""
-
 import os
-import sys
-from typing import Dict, Any
+from pathlib import Path
 
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.dirname(PROJECT_ROOT)
-PATHS = {
-    'project_root': PROJECT_ROOT,
-    'src_dir': os.path.join(PROJECT_ROOT, 'src'),
-    'scripts_dir': os.path.join(PROJECT_ROOT, 'scripts'),
-    'results_dir': os.path.join(PROJECT_ROOT, 'results'),
-    'logs_dir': os.path.join(PROJECT_ROOT, 'logs'),
-    'data_dir': os.path.join(REPO_ROOT, 'data'),
-    'data_cache_dir': os.path.join(REPO_ROOT, 'data', 'cache'),
-}
-
-# 基础配置
+# ==========================================
+# 1. 基础回测配置 (BASE_CONFIG)
+# ==========================================
 BASE_CONFIG = {
-    # 数据配置
-    'data_source': 'akshare',  # 'tushare' 或 'akshare'
-    'tushare_token': os.getenv('TUSHARE_TOKEN', ''),
-    'data_cache_dir': PATHS['data_cache_dir'],
-    
-    # 策略参数
-    'ma_period': 20,  # MA20周期
-    'max_loss_pct': 0.06,  # 最大止损容忍度6%
-    'force_stop_pct': 0.03,  # 强制止损3%
-    
-    # 交易品种配置
-    'instruments': {
-        'RB0': {  # 螺纹钢主连
-            'name': '螺纹钢主连',
-            'exchange': 'SHF',
-            'commission': 0.0003,  # 万分之三
-            'margin_rate': 0.10,  # 保证金10%
-            'contract_multiplier': 10,  # 合约乘数
-            'slippage': 0.001,  # 滑点0.1%
-        },
-        'CU0': {  # 铜主连
-            'name': '铜主连',
-            'exchange': 'SHF',
-            'commission': 0.00005,  # 万分之0.5
-            'margin_rate': 0.08,  # 保证金8%
-            'contract_multiplier': 5,
-            'slippage': 0.001,
-        },
-        'IF0': {  # 沪深300主连
-            'name': '沪深300主连',
-            'exchange': 'CFFEX',
-            'commission': 0.000023,  # 万分之0.23
-            'margin_rate': 0.12,  # 保证金12%
-            'contract_multiplier': 300,
-            'slippage': 0.001,
-        }
-    },
-    
-    # 回测配置
-    'backtest': {
-        'start_date': '2024-01-01',
-        'end_date': '2025-12-31',
-        'initial_capital': 100000,  # 初始资金
-        'risk_per_trade': 0.02,  # 每笔交易风险2%
-        'max_position_size': 0.8,  # 最大仓位80%
-    },
-    
-    # 日志配置
-    'logging': {
-        'level': 'INFO',
-        'format': '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        'file': os.path.join(PATHS['logs_dir'], 'strategy.log'),
-    },
-    'paths': PATHS
+    'initial_capital': 100000.0,
+    'commission_rate': 0.0003,      # 万三佣金
+    'tax_rate': 0.001,              # 股票印花税 (卖出时1‰)
+    'slippage': 0.01,               # 滑点
+    'print_log': True,              # 是否打印回测日志
+    'data_source': 'local',         # 数据来源: local/tushare/akshare
+    'risk_free_rate': 0.03,         # 夏普比率计算用的无风险利率
 }
 
-# K线合成配置
+# ==========================================
+# 2. 交易品种配置 (INSTRUMENT_SETTINGS)
+# ==========================================
+INSTRUMENT_SETTINGS = {
+    'DEFAULT': {
+        'symbol': 'Generic',
+        'contract_multiplier': 100.0,  # 股票每手100股
+        'margin_rate': 1.0,            # 股票全额交易
+        'tick_size': 0.01,
+        'price_limit': 0.10,           # 涨跌停限制
+    },
+    '600549.SH': {
+        'symbol': '厦门钨业',
+        'contract_multiplier': 100.0,
+        'margin_rate': 1.0,
+        'tick_size': 0.01,
+        'price_limit': 0.10,
+    }
+}
+
+# ==========================================
+# 3. K线合成配置 (RESAMPLE_CONFIG)
+# ==========================================
+# 虽然 B1 策略推荐使用原始日线，但保留此接口以防你做多周期测试
 RESAMPLE_CONFIG = {
-    'target_period': '2D',  # 2日K线
-    'aggregation_rules': {
+    'enabled': False,               # B1 策略默认关闭2日合成
+    'target_period': '2D',
+    'agg_func': {
         'open': 'first',
         'high': 'max',
         'low': 'min',
         'close': 'last',
-        'volume': 'sum',
-        'amount': 'sum',
+        'volume': 'sum'
     }
 }
 
-# 性能分析配置
-ANALYSIS_CONFIG = {
-    'indicators': [
-        'total_return',
-        'annual_return',
-        'sharpe_ratio',
-        'max_drawdown',
-        'win_rate',
-        'profit_factor',
-        'trade_count',
-        'avg_holding_days'
-    ],
-    'visualization': {
-        'equity_curve': True,
-        'drawdown_chart': True,
-        'trade_distribution': True,
-        'monthly_returns': True,
-    }
+# ==========================================
+# 4. 策略参数配置 (STRATEGY_PARAMS)
+# ==========================================
+STRATEGY_PARAMS = {
+    'bbi_periods': [3, 6, 12, 24],  # BBI核心周期
+    'kdj_n': 9,
+    'j_threshold': 30,              # B1 入场临界值
+    'vol_ratio_limit': 0.416,       # 缩量临界值
+    'min_hold_days': 1,             # 最小持仓天数
 }
 
-def get_config(section: str = None) -> Dict[str, Any]:
-    """获取配置
-    
-    Args:
-        section: 配置段名称，如果为None返回所有配置
-        
-    Returns:
-        配置字典
-    """
-    if section is None:
-        return BASE_CONFIG
-    return BASE_CONFIG.get(section, {})
+# ==========================================
+# 5. 风险管理配置 (RISK_CONFIG)
+# ==========================================
+RISK_CONFIG = {
+    'stop_loss_ticks': 3,           # 只输一根K线：入场K最低价下方N个价位
+    'take_profit_pct': 5.0,         # 中长阳判定涨幅
+    'max_position_pct': 0.95,       # 单股最大仓位上限
+    'bbi_exit_days': 2,             # 连续跌破BBI几天离场
+}
 
-def get_instrument_config(symbol: str) -> Dict[str, Any]:
-    """获取特定品种配置
-    
-    Args:
-        symbol: 品种代码
-        
-    Returns:
-        品种配置字典
-    """
-    return BASE_CONFIG['instruments'].get(symbol, {})
+# ==========================================
+# 6. 性能分析配置 (PERFORMANCE_CONFIG)
+# ==========================================
+PERFORMANCE_CONFIG = {
+    'benchmark': '000300.SH',       # 沪深300作为基准
+    'annual_days': 252,             # 交易日计数
+    'plot_save_format': 'png',
+}
 
-def validate_config() -> bool:
-    """验证配置有效性
-    
-    Returns:
-        配置是否有效
-    """
-    # 检查Tushare token
-    if BASE_CONFIG['data_source'] == 'tushare' and not BASE_CONFIG['tushare_token']:
-        print("警告: Tushare token未设置，请设置环境变量TUSHARE_TOKEN")
-        return False
-    
-    # 检查参数范围
-    if BASE_CONFIG['ma_period'] <= 0:
-        print("错误: MA周期必须大于0")
-        return False
-    
-    if BASE_CONFIG['max_loss_pct'] <= 0 or BASE_CONFIG['force_stop_pct'] <= 0:
-        print("错误: 止损比例必须大于0")
-        return False
-    
-    return True
+# ==========================================
+# 7. 日志配置 (LOGGING_CONFIG)
+# ==========================================
+LOGGING_CONFIG = {
+    'level': 'INFO',
+    'format': '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    'log_to_file': True
+}
 
-def get_paths() -> Dict[str, str]:
-    return PATHS
+# ==========================================
+# 8. 路径与公共方法 (保持原大框架方法不变)
+# ==========================================
+def get_paths():
+    base_dir = Path(__file__).parent
+    paths = {
+        'base_dir': base_dir,
+        'data_dir': base_dir / "data",
+        'results_dir': base_dir / "results",
+        'cache_dir': base_dir / "cache",
+        'log_dir': base_dir / "logs"
+    }
+    # 自动创建目录
+    for p in paths.values():
+        p.mkdir(parents=True, exist_ok=True)
+    return paths
 
-def ensure_directories() -> None:
-    for key in ['src_dir', 'scripts_dir', 'results_dir', 'logs_dir', 'data_dir', 'data_cache_dir']:
-        os.makedirs(PATHS[key], exist_ok=True)
+def get_config(category='base'):
+    """统一配置获取接口"""
+    configs = {
+        'base': BASE_CONFIG,
+        'strategy': STRATEGY_PARAMS,
+        'risk': RISK_CONFIG,
+        'instruments': INSTRUMENT_SETTINGS,
+        'resample': RESAMPLE_CONFIG,
+        'performance': PERFORMANCE_CONFIG,
+        'logging': LOGGING_CONFIG,
+        'paths': get_paths()
+    }
+    return configs.get(category, BASE_CONFIG)
 
-def add_sys_path() -> None:
-    paths_to_add = [PROJECT_ROOT, PATHS['src_dir'], PATHS['scripts_dir']]
-    for p in paths_to_add:
-        if p not in sys.path:
-            sys.path.insert(0, p)
+def get_instrument_config(symbol='600549.SH'):
+    """回测引擎调用的核心方法"""
+    base = get_config('base')
+    risk = get_config('risk')
+    # 获取品种特定配置，若无则用默认
+    inst = INSTRUMENT_SETTINGS.get(symbol, INSTRUMENT_SETTINGS['DEFAULT'])
+    return {**base, **risk, **inst}
 
-add_sys_path()
-ensure_directories()
+if __name__ == "__main__":
+    # 测试方法
+    print(">>> 检查品种配置...")
+    test_inst = get_instrument_config('600549.SH')
+    print(f"品种名称: {test_inst['symbol']}, 保证金率: {test_inst['margin_rate']}")
+    
+    print("\n>>> 检查路径配置...")
+    for k, v in get_paths().items():
+        print(f"{k}: {v}")

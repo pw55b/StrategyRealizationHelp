@@ -1,6 +1,6 @@
 """
-MA20趋势跟踪策略 - 数据获取模块
-支持tushare和akshare数据源
+知行超级B1策略 - 数据获取模块
+支持 Tushare 和 Akshare 的股票数据获取
 """
 
 import pandas as pd
@@ -9,6 +9,7 @@ import logging
 import os
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta
+from pathlib import Path  # 确保文件顶部导入了 Path
 
 try:
     import tushare as ts
@@ -34,212 +35,121 @@ logger = logging.getLogger(__name__)
 
 
 class DataFetcher:
-    """期货数据获取器"""
+    """股票数据获取器"""
     
-    def __init__(self, data_source: str = 'tushare'):
+    def __init__(self, data_source: str = 'akshare'):
         """初始化数据获取器
         
         Args:
             data_source: 数据源 ('tushare' 或 'akshare')
         """
         self.data_source = data_source
-        self.config = get_config()
+        self.config = get_config('base')
         
+        # Tushare 初始化
         if data_source == 'tushare' and TUSHARE_AVAILABLE:
-            token = self.config['tushare_token']
-            if not token:
-                raise ValueError("Tushare token未设置，请设置环境变量TUSHARE_TOKEN")
+            token = os.getenv('TUSHARE_TOKEN', '') # 建议从环境变量读取
             ts.set_token(token)
             self.pro = ts.pro_api()
-            logger.info("Tushare数据源初始化成功")
-        elif data_source == 'akshare' and AKSHARE_AVAILABLE:
-            logger.info("Akshare数据源初始化成功")
-        else:
-            raise ValueError(f"数据源 {data_source} 不可用")
     
-    def fetch_futures_data(self, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
-        """获取期货历史数据"""
-        logger.info(f"获取 {symbol} 数据，时间范围: {start_date} 至 {end_date}")
-        
+    def fetch_data(self, symbol: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
+        """通用获取入口：根据 source 调用不同接口"""
         if self.data_source == 'tushare':
-            return self._fetch_from_tushare(symbol, start_date, end_date)
-        elif self.data_source == 'akshare':
-            return self._fetch_from_akshare(symbol, start_date, end_date)
+            return self.fetch_tushare_stock(symbol, start_date, end_date)
         else:
-            raise ValueError(f"不支持的数据源: {self.data_source}")
-    
-    def _fetch_from_tushare(self, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
-        """从Tushare获取期货数据"""
+            return self.fetch_akshare_stock(symbol, start_date, end_date)
+
+    def fetch_akshare_stock(self, symbol: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
+        """通过 Akshare 获取 A 股历史数据"""
+        if not AKSHARE_AVAILABLE:
+            logger.error("Akshare 未安装")
+            return None
+        
         try:
-            start_date_str = start_date.replace('-', '')
-            end_date_str = end_date.replace('-', '')
+            # 格式转换：600549.SH -> 600549
+            stock_code = symbol.split('.')[0]
+            start_clean = start_date.replace('-', '')
+            end_clean = end_date.replace('-', '')
             
-            instrument_config = get_instrument_config(symbol)
-            df = self.pro.fut_daily(
-                ts_code=f"{symbol}.SHF",
-                start_date=start_date_str,
-                end_date=end_date_str,
-                fields='ts_code,trade_date,open,high,low,close,vol,oi'
-            )
+            logger.info(f"正在从 Akshare 获取股票 {symbol} 数据...")
+            df = ak.stock_zh_a_hist(symbol=stock_code, period="daily", 
+                                   start_date=start_clean, end_date=end_clean, 
+                                   adjust="qfq") # 使用前复权
             
-            if df.empty:
-                logger.warning(f"Tushare未找到 {symbol} 的数据")
-                for exchange in ['DCE', 'CZCE', 'CFFEX']:
-                    df = self.pro.fut_daily(
-                        ts_code=f"{symbol}.{exchange}",
-                        start_date=start_date_str,
-                        end_date=end_date_str,
-                        fields='ts_code,trade_date,open,high,low,close,vol,oi'
-                    )
-                    if not df.empty:
-                        logger.info(f"在 {exchange} 找到 {symbol} 数据")
-                        break
-            
-            if df.empty:
-                raise ValueError(f"未找到 {symbol} 的数据")
-            
-            df = self._process_tushare_data(df)
-            logger.info(f"成功获取 {len(df)} 条Tushare数据")
-            return df
-            
-        except Exception as e:
-            logger.error(f"Tushare数据获取失败: {e}")
-            raise
-    
-    def _fetch_from_akshare(self, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
-        """从Akshare获取期货数据"""
-        try:
-            df = ak.futures_zh_daily_sina(symbol=symbol)
-            
-            if df.empty:
-                raise ValueError(f"Akshare未找到 {symbol} 的数据")
-            
-            df = self._process_akshare_data(df)
-            
+            # 统一字段名以适配回测引擎
+            df = df.rename(columns={
+                "日期": "date",
+                "开盘": "open",
+                "最高": "high",
+                "最低": "low",
+                "收盘": "close",
+                "成交量": "volume",
+                "成交额": "amount"
+            })
             df['date'] = pd.to_datetime(df['date'])
-            start_dt = pd.to_datetime(start_date)
-            end_dt = pd.to_datetime(end_date)
-            df = df[(df['date'] >= start_dt) & (df['date'] <= end_dt)]
-            
-            logger.info(f"成功获取 {len(df)} 条Akshare数据")
-            return df
+            return df[['date', 'open', 'high', 'low', 'close', 'volume']]
             
         except Exception as e:
-            logger.error(f"Akshare数据获取失败: {e}")
-            raise
-    
-    def _process_tushare_data(self, df: pd.DataFrame) -> pd.DataFrame:
-        """处理Tushare数据"""
-        df = df.rename(columns={
-            'trade_date': 'date',
-            'vol': 'volume',
-            'oi': 'open_interest'
-        })
+            logger.error(f"Akshare 获取失败: {e}")
+            return None
+
+    def fetch_tushare_stock(self, symbol: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
+        """通过 Tushare 获取 A 股历史数据"""
+        if not TUSHARE_AVAILABLE:
+            logger.error("Tushare 未安装")
+            return None
         
-        df['date'] = pd.to_datetime(df['date'])
-        
-        price_columns = ['open', 'high', 'low', 'close']
-        for col in price_columns:
-            df[col] = pd.to_numeric(df[col], errors='coerce')
-        
-        df['volume'] = pd.to_numeric(df['volume'], errors='coerce').fillna(0)
-        df['open_interest'] = pd.to_numeric(df['open_interest'], errors='coerce').fillna(0)
-        
-        df = df.sort_values('date').reset_index(drop=True)
-        self._validate_price_data(df)
-        
-        return df[['date', 'open', 'high', 'low', 'close', 'volume', 'open_interest']]
-    
-    def _process_akshare_data(self, df: pd.DataFrame) -> pd.DataFrame:
-        """处理Akshare数据"""
-        df = df.rename(columns={
-            'date': 'date',
-            'volume': 'volume'
-        })
-        
-        df['date'] = pd.to_datetime(df['date'])
-        
-        price_columns = ['open', 'high', 'low', 'close']
-        for col in price_columns:
-            df[col] = pd.to_numeric(df[col], errors='coerce')
-        
-        df['volume'] = pd.to_numeric(df['volume'], errors='coerce').fillna(0)
-        
-        if 'open_interest' not in df.columns:
-            df['open_interest'] = 0
-        
-        df = df.sort_values('date').reset_index(drop=True)
-        self._validate_price_data(df)
-        
-        return df[['date', 'open', 'high', 'low', 'close', 'volume', 'open_interest']]
-    
-    def _validate_price_data(self, df: pd.DataFrame) -> None:
-        """验证价格数据的有效性"""
-        if df[['open', 'high', 'low', 'close']].isnull().any().any():
-            logger.warning("价格数据中存在缺失值")
-        
-        invalid_high = df['high'] < df[['open', 'close']].max(axis=1)
-        invalid_low = df['low'] > df[['open', 'close']].min(axis=1)
-        
-        if invalid_high.any():
-            logger.warning(f"发现 {invalid_high.sum()} 条数据high价格异常")
-        
-        if invalid_low.any():
-            logger.warning(f"发现 {invalid_low.sum()} 条数据low价格异常")
-        
-        df['price_change'] = df['close'].pct_change().abs()
-        extreme_changes = df['price_change'] > 0.2
-        
-        if extreme_changes.any():
-            logger.warning(f"发现 {extreme_changes.sum()} 条数据单日涨跌幅超过20%")
-    
-    def save_data(self, df: pd.DataFrame, symbol: str, data_dir: Optional[str] = None) -> str:
-        """保存数据到本地文件"""
+        try:
+            start_clean = start_date.replace('-', '')
+            end_clean = end_date.replace('-', '')
+            
+            # 使用 pro_bar 接口获取前复权数据
+            df = ts.pro_bar(ts_code=symbol, adj='qfq', 
+                            start_date=start_clean, end_date=end_clean)
+            
+            df = df.rename(columns={'trade_date': 'date', 'vol': 'volume'})
+            df['date'] = pd.to_datetime(df['date'])
+            # Tushare 返回是倒序的，需要转为正序
+            df = df.sort_values('date').reset_index(drop=True)
+            return df[['date', 'open', 'high', 'low', 'close', 'volume']]
+            
+        except Exception as e:
+            logger.error(f"Tushare 获取失败: {e}")
+            return None
+
+
+    def save_to_local(self, df: pd.DataFrame, symbol: str) -> str:
+        """保存数据到 local 目录"""
         paths = get_paths()
-        target_dir = data_dir or paths['data_dir']
-        os.makedirs(target_dir, exist_ok=True)
+        # 核心修复：强制转换为 Path 对象确保 / 运算符可用
+        target_dir = Path(paths['data_dir']) 
         
-        start_date = df['date'].min().strftime('%Y%m%d')
-        end_date = df['date'].max().strftime('%Y%m%d')
-        filename = f"{symbol}_{start_date}_{end_date}.csv"
-        filepath = os.path.join(target_dir, filename)
+        # 自动创建目录（防止文件夹不存在报错）
+        target_dir.mkdir(parents=True, exist_ok=True)
+        
+        filename = f"{symbol}_daily.csv"
+        filepath = target_dir / filename
         
         df.to_csv(filepath, index=False)
-        logger.info(f"数据已保存到: {filepath}")
-        
-        return filepath
+        logger.info(f"数据已保存至: {filepath}")
+        return str(filepath)
     
-    def load_cached_data(self, filepath: str) -> Optional[pd.DataFrame]:
-        """从缓存文件加载数据"""
-        if os.path.exists(filepath):
-            df = pd.read_csv(filepath)
-            df['date'] = pd.to_datetime(df['date'])
-            logger.info(f"从缓存加载数据: {len(df)} 条记录")
-            return df
-        return None
 
-
+# === 测试模块 ===
 def test_data_fetcher():
-    print("测试数据获取器...")
+    print(">>> 测试股票数据获取器...")
+    fetcher = DataFetcher('akshare')  # 默认使用 akshare，无需 token
     
-    if TUSHARE_AVAILABLE:
-        try:
-            fetcher = DataFetcher('tushare')
-            df = fetcher.fetch_futures_data('RB0', '2023-01-01', '2023-01-31')
-            print(f"Tushare数据获取成功: {len(df)} 条记录")
-            print(df.head())
-        except Exception as e:
-            print(f"Tushare测试失败: {e}")
+    # 获取厦门钨业数据测试
+    symbol = '600549.SH'
+    df = fetcher.fetch_data(symbol, '2026-01-01', '2026-02-07')
     
-    if AKSHARE_AVAILABLE:
-        try:
-            fetcher = DataFetcher('akshare')
-            df = fetcher.fetch_futures_data('RB0', '2023-01-01', '2023-01-31')
-            print(f"Akshare数据获取成功: {len(df)} 条记录")
-            print(df.head())
-        except Exception as e:
-            print(f"Akshare测试失败: {e}")
-
+    if df is not None and not df.empty:
+        print(f"成功获取 {symbol} 数据: {len(df)} 条记录")
+        print(df.head())
+        fetcher.save_to_local(df, symbol)
+    else:
+        print("数据获取失败，请检查网络或 API 设置。")
 
 if __name__ == "__main__":
     test_data_fetcher()

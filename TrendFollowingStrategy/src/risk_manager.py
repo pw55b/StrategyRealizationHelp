@@ -1,8 +1,3 @@
-"""
-MA20趋势跟踪策略 - 风险管理模块
-实现动态止损计算、仓位管理等功能
-"""
-
 import pandas as pd
 import numpy as np
 import logging
@@ -13,384 +8,138 @@ from enum import Enum
 # 设置日志
 logger = logging.getLogger(__name__)
 
-
-class PositionSide(Enum):
-    """持仓方向"""
-    LONG = 1     # 做多
-    SHORT = -1   # 做空
-    NONE = 0     # 无持仓
-
-
-@dataclass
-class RiskParameters:
-    """风险参数"""
-    max_loss_pct: float = 0.06      # 最大止损容忍度6%
-    force_stop_pct: float = 0.03    # 强制止损3%
-    risk_per_trade: float = 0.02    # 每笔交易风险2%
-    max_position_pct: float = 0.8   # 最大仓位80%
-    min_position_size: int = 1      # 最小仓位1手
-
+class ExitType(Enum):
+    STOP_LOSS = "硬止损(跌破入场K)"
+    FAILED_B1 = "B1失败(无力/砸盘)"
+    TAKE_PROFIT_HALF = "止盈一半(BBI确认)"
+    TAKE_PROFIT_ALL = "全仓获利离场"
+    BBI_EXIT = "跌破BBI离场"
+    NONE = "继续持仓"
 
 @dataclass
-class StopLossResult:
-    """止损计算结果"""
-    stop_price: float
-    stop_distance_pct: float
-    risk_amount: float
-    is_forced_stop: bool
-    calculation_reason: str
+class RiskStatus:
+    """记录持仓过程中的风控状态"""
+    entry_price: float
+    entry_low: float      # 入场那根K线的最低价
+    stop_price: float     # 计算出的硬止损位
+    consecutive_below_bbi: int = 0  # 连续低于BBI的天数
+    consecutive_above_bbi: int = 0  # 连续站稳BBI的天数
+    has_sold_half: bool = False     # 是否已经卖掉一半
+    days_held: int = 0
 
-
-@dataclass
-class PositionSizeResult:
-    """仓位大小计算结果"""
-    position_size: int
-    required_margin: float
-    risk_amount: float
-    risk_pct_of_capital: float
-    calculation_reason: str
-
-
-class RiskManager:
-    """风险管理员 - 负责止损计算和仓位管理"""
+class StockRiskManager:
+    """
+    针对B1策略的股票风控管理器
+    核心逻辑：只输一根K线，BBI线动态止盈
+    """
     
-    def __init__(self, parameters: Optional[RiskParameters] = None):
-        """初始化风险管理器
-        
-        Args:
-            parameters: 风险参数，如果为None使用默认参数
+    def __init__(self, tick_size: float = 0.01, ticks_below: int = 3):
         """
-        self.parameters = parameters or RiskParameters()
-    
-    def calculate_stop_loss(self, entry_price: float, prev_extreme: float, 
-                          direction: PositionSide, **kwargs) -> StopLossResult:
-        """计算止损价格
-        
-        止损规则：
-        做多时：
-        - 基础止损 = 前一根K线的最低价
-        - 止损距离 = (进场价 - 基础止损) / 进场价
-        - 如果止损距离 > 6%: 实际止损 = 进场价 × (1 - 3%)
-        - 否则: 实际止损 = 基础止损
-        
-        做空时：同理，使用前一根K线的最高价
-        
         Args:
-            entry_price: 进场价格
-            prev_extreme: 前一根K线的极值（做多用最低价，做空用最高价）
-            direction: 持仓方向
-            **kwargs: 其他参数
-            
-        Returns:
-            止损计算结果
+            tick_size: 最小变动单位（股票通常0.01）
+            ticks_below: 止损位设在入场K线下方几个价位（2-5个）
         """
-        logger.info(f"计算{'做多' if direction == PositionSide.LONG else '做空'}止损价格...")
+        self.tick_size = tick_size
+        self.ticks_below = ticks_below
+
+    def get_initial_stop(self, entry_low: float) -> float:
+        """规则：只输一根K线，入场K最低价下方2-5个价位"""
+        return entry_low - (self.ticks_below * self.tick_size)
+
+    def evaluate_risk(self, 
+                      current_data: Dict[str, Any], 
+                      status: RiskStatus) -> Tuple[ExitType, str]:
+        """
+        每日风控检查逻辑
+        current_data 包含: close, open, high, low, bbi, change_pct (当日涨幅)
+        """
+        c = current_data['close']
+        o = current_data['open']
+        l = current_data['low']
+        h = current_data['high']
+        bbi = current_data['bbi']
+        change_pct = current_data.get('change_pct', 0)
         
-        if direction == PositionSide.LONG:
-            # 做多止损计算
-            base_stop = prev_extreme
-            stop_distance_pct = (entry_price - base_stop) / entry_price
-            
-            if stop_distance_pct > self.parameters.max_loss_pct:
-                # 超过6%容忍度，使用强制3%止损
-                stop_price = entry_price * (1 - self.parameters.force_stop_pct)
-                is_forced_stop = True
-                reason = f"基础止损距离{stop_distance_pct:.2%}超过{self.parameters.max_loss_pct:.2%}，使用强制{self.parameters.force_stop_pct:.2%}止损"
-            else:
-                # 使用基础止损
-                stop_price = base_stop
-                is_forced_stop = False
-                reason = f"基础止损距离{stop_distance_pct:.2%}在容忍范围内"
-            
-            # 确保止损价低于进场价
-            if stop_price >= entry_price:
-                stop_price = entry_price * (1 - self.parameters.force_stop_pct)
-                reason = f"基础止损价{base_stop:.2f} >= 进场价{entry_price:.2f}，使用强制止损"
+        status.days_held += 1
+
+        # --- 1. 硬性止损：跌破入场K线下方位 ---
+        if c < status.stop_price:
+            return ExitType.STOP_LOSS, f"收盘价{c:.2f}跌破止损位{status.stop_price:.2f}"
+
+        # --- 2. 错判B1及时离场 ---
+        # 失败迹象B：次日高开低走长阴线 (砸盘)
+        if status.days_held == 1:
+            if o > status.entry_price and c < o and (o - c)/o > 0.03:
+                return ExitType.FAILED_B1, "次日高开低走长阴线砸盘"
         
-        elif direction == PositionSide.SHORT:
-            # 做空止损计算
-            base_stop = prev_extreme
-            stop_distance_pct = (base_stop - entry_price) / entry_price
-            
-            if stop_distance_pct > self.parameters.max_loss_pct:
-                # 超过6%容忍度，使用强制3%止损
-                stop_price = entry_price * (1 + self.parameters.force_stop_pct)
-                is_forced_stop = True
-                reason = f"基础止损距离{stop_distance_pct:.2%}超过{self.parameters.max_loss_pct:.2%}，使用强制{self.parameters.force_stop_pct:.2%}止损"
-            else:
-                # 使用基础止损
-                stop_price = base_stop
-                is_forced_stop = False
-                reason = f"基础止损距离{stop_distance_pct:.2%}在容忍范围内"
-            
-            # 确保止损价高于进场价
-            if stop_price <= entry_price:
-                stop_price = entry_price * (1 + self.parameters.force_stop_pct)
-                reason = f"基础止损价{base_stop:.2f} <= 进场价{entry_price:.2f}，使用强制止损"
-        
+        # 失败迹象A：长时间无中长阳确认 (横盘无力)
+        if status.days_held >= 5 and not status.has_sold_half:
+            if status.consecutive_above_bbi < 1:
+                return ExitType.FAILED_B1, "入场后长时间无中长阳确认"
+
+        # --- 3. 止盈与减仓逻辑 ---
+        if not status.has_sold_half:
+            # 策略：横穿BBI中长阳(约5%) 或 站稳BBI之上2天
+            if (c > bbi and change_pct >= 5.0) or (status.consecutive_above_bbi >= 2):
+                status.has_sold_half = True
+                return ExitType.TAKE_PROFIT_HALF, "满足减仓条件(中长阳或站稳BBI)"
         else:
-            raise ValueError(f"无效的持仓方向: {direction}")
-        
-        # 计算风险金额（每手）
-        risk_amount = abs(entry_price - stop_price)
-        
-        result = StopLossResult(
-            stop_price=stop_price,
-            stop_distance_pct=abs(stop_distance_pct),
-            risk_amount=risk_amount,
-            is_forced_stop=is_forced_stop,
-            calculation_reason=reason
-        )
-        
-        logger.info(f"止损计算完成: {reason}")
-        logger.info(f"止损价: {stop_price:.2f}, 止损距离: {abs(stop_distance_pct):.2%}")
-        
-        return result
-    
-    def calculate_position_size(self, capital: float, entry_price: float, 
-                              stop_price: float, margin_rate: float = 0.10,
-                              contract_multiplier: float = 10.0) -> PositionSizeResult:
-        """计算仓位大小
-        
-        基于风险管理的仓位计算：
-        1. 计算每手风险金额
-        2. 根据账户资金的2%确定最大可开手数
-        3. 检查保证金是否足够（不超过80%资金）
-        
-        Args:
-            capital: 可用资金
-            entry_price: 进场价格
-            stop_price: 止损价格
-            margin_rate: 保证金比例
-            contract_multiplier: 合约乘数
-            
-        Returns:
-            仓位大小计算结果
-        """
-        logger.info(f"计算仓位大小，资金: {capital:.2f}, 进场价: {entry_price:.2f}")
-        
-        # 每手风险金额
-        risk_per_contract = abs(entry_price - stop_price) * contract_multiplier
-        
-        # 基于风险的最大可开手数（账户的2%）
-        max_risk_amount = capital * self.parameters.risk_per_trade
-        max_by_risk = int(max_risk_amount / risk_per_contract)
-        
-        # 基于保证金的最大可开手数（不超过80%资金）
-        margin_per_contract = entry_price * contract_multiplier * margin_rate
-        max_by_margin = int((capital * self.parameters.max_position_pct) / margin_per_contract)
-        
-        # 取两者较小值，但不小于最小仓位
-        position_size = max(self.parameters.min_position_size, 
-                           min(max_by_risk, max_by_margin))
-        
-        # 计算实际风险
-        actual_risk_amount = risk_per_contract * position_size
-        actual_risk_pct = actual_risk_amount / capital
-        required_margin = margin_per_contract * position_size
-        
-        reason = f"风险限制: {max_by_risk}手, 保证金限制: {max_by_margin}手, "
-        if max_by_risk <= max_by_margin:
-            reason += "风险因素主导"
+            # 减仓后：若再出现长阳，卖掉另一半
+            if change_pct >= 5.0:
+                return ExitType.TAKE_PROFIT_ALL, "减仓后再现长阳，落袋为安"
+
+        # --- 4. BBI离场信号 ---
+        if c < bbi:
+            status.consecutive_below_bbi += 1
+            status.consecutive_above_bbi = 0
         else:
-            reason += "保证金因素主导"
-        
-        result = PositionSizeResult(
-            position_size=position_size,
-            required_margin=required_margin,
-            risk_amount=actual_risk_amount,
-            risk_pct_of_capital=actual_risk_pct,
-            calculation_reason=reason
-        )
-        
-        logger.info(f"仓位计算完成: {position_size}手, 风险金额: {actual_risk_amount:.2f}, "
-                   f"风险比例: {actual_risk_pct:.2%}")
-        
-        return result
-    
-    def calculate_trailing_stop(self, entry_price: float, current_price: float,
-                              extreme_price: float, direction: PositionSide,
-                              trailing_pct: float = 0.02) -> float:
-        """计算移动止损价格
-        
-        Args:
-            entry_price: 进场价格
-            current_price: 当前价格
-            extreme_price: 极值价格（做多用最高价，做空用最低价）
-            direction: 持仓方向
-            trailing_pct: 移动止损百分比
-            
-        Returns:
-            移动止损价格
-        """
-        if direction == PositionSide.LONG:
-            # 做多移动止损：从最高价回撤2%
-            trailing_stop = extreme_price * (1 - trailing_pct)
-            # 确保不亏损（至少保本）
-            trailing_stop = max(trailing_stop, entry_price)
-        elif direction == PositionSide.SHORT:
-            # 做空移动止损：从最低价反弹2%
-            trailing_stop = extreme_price * (1 + trailing_pct)
-            # 确保不亏损（至少保本）
-            trailing_stop = min(trailing_stop, entry_price)
-        else:
-            raise ValueError(f"无效的持仓方向: {direction}")
-        
-        return trailing_stop
-    
-    def validate_risk_parameters(self) -> Dict[str, Any]:
-        """验证风险参数的有效性
-        
-        Returns:
-            验证结果
-        """
-        issues = []
-        
-        # 检查止损比例
-        if self.parameters.max_loss_pct <= 0:
-            issues.append("最大止损容忍度必须大于0")
-        
-        if self.parameters.force_stop_pct <= 0:
-            issues.append("强制止损比例必须大于0")
-        
-        if self.parameters.force_stop_pct >= self.parameters.max_loss_pct:
-            issues.append("强制止损比例应小于最大止损容忍度")
-        
-        # 检查风险比例
-        if self.parameters.risk_per_trade <= 0 or self.parameters.risk_per_trade >= 0.1:
-            issues.append("每笔交易风险比例应在0-10%之间")
-        
-        if self.parameters.max_position_pct <= 0 or self.parameters.max_position_pct > 1:
-            issues.append("最大仓位比例应在0-100%之间")
-        
-        # 检查仓位大小
-        if self.parameters.min_position_size < 1:
-            issues.append("最小仓位不能小于1手")
-        
-        return {
-            'is_valid': len(issues) == 0,
-            'issues': issues,
-            'parameters': self.parameters
-        }
-    
-    def get_risk_summary(self, trades_df: pd.DataFrame) -> Dict[str, Any]:
-        """获取风险统计摘要
-        
-        Args:
-            trades_df: 交易记录DataFrame
-            
-        Returns:
-            风险统计信息
-        """
-        if trades_df.empty:
-            return {}
-        
-        # 基础统计
-        total_trades = len(trades_df)
-        winning_trades = (trades_df['pnl'] > 0).sum()
-        losing_trades = (trades_df['pnl'] < 0).sum()
-        
-        # 盈亏统计
-        total_pnl = trades_df['pnl'].sum()
-        avg_win = trades_df[trades_df['pnl'] > 0]['pnl'].mean() if winning_trades > 0 else 0
-        avg_loss = trades_df[trades_df['pnl'] < 0]['pnl'].mean() if losing_trades > 0 else 0
-        
-        # 风险指标
-        max_loss = trades_df['pnl'].min()
-        max_win = trades_df['pnl'].max()
-        win_rate = winning_trades / total_trades if total_trades > 0 else 0
-        
-        # 盈亏比
-        profit_factor = abs(avg_win / avg_loss) if avg_loss != 0 else float('inf')
-        
-        # 回撤相关
-        cumulative_pnl = trades_df['pnl'].cumsum()
-        running_max = cumulative_pnl.expanding().max()
-        drawdown = cumulative_pnl - running_max
-        max_drawdown = drawdown.min()
-        
-        summary = {
-            'total_trades': total_trades,
-            'winning_trades': winning_trades,
-            'losing_trades': losing_trades,
-            'win_rate': win_rate,
-            'total_pnl': total_pnl,
-            'avg_win': avg_win,
-            'avg_loss': avg_loss,
-            'profit_factor': profit_factor,
-            'max_win': max_win,
-            'max_loss': max_loss,
-            'max_drawdown': max_drawdown
-        }
-        
-        return summary
+            status.consecutive_above_bbi += 1
+            status.consecutive_below_bbi = 0
 
+        # 规则：连续两日收盘跌破BBI线，果断离场
+        if status.consecutive_below_bbi >= 2:
+            return ExitType.BBI_EXIT, "股价连续两日收盘跌破BBI线"
 
-def test_risk_manager():
-    """测试风险管理器"""
-    print("测试风险管理器...")
-    
-    # 创建风险管理器
-    risk_manager = RiskManager()
-    
-    print("\n1. 测试做多止损计算:")
-    entry_price = 4000.0
-    prev_low = 3800.0
-    
-    result = risk_manager.calculate_stop_loss(entry_price, prev_low, PositionSide.LONG)
-    print(f"进场价: {entry_price}, 前低: {prev_low}")
-    print(f"止损价: {result.stop_price:.2f}")
-    print(f"止损距离: {result.stop_distance_pct:.2%}")
-    print(f"风险金额: {result.risk_amount:.2f}")
-    print(f"是否强制止损: {result.is_forced_stop}")
-    print(f"原因: {result.calculation_reason}")
-    
-    print("\n2. 测试做空止损计算:")
-    entry_price = 4000.0
-    prev_high = 4200.0
-    
-    result = risk_manager.calculate_stop_loss(entry_price, prev_high, PositionSide.SHORT)
-    print(f"进场价: {entry_price}, 前高: {prev_high}")
-    print(f"止损价: {result.stop_price:.2f}")
-    print(f"止损距离: {result.stop_distance_pct:.2%}")
-    print(f"原因: {result.calculation_reason}")
-    
-    print("\n3. 测试仓位大小计算:")
-    capital = 100000.0
-    entry_price = 4000.0
-    stop_price = 3800.0
-    margin_rate = 0.10
-    contract_multiplier = 10.0
-    
-    position_result = risk_manager.calculate_position_size(
-        capital, entry_price, stop_price, margin_rate, contract_multiplier
-    )
-    print(f"资金: {capital}, 进场价: {entry_price}, 止损价: {stop_price}")
-    print(f"建议仓位: {position_result.position_size}手")
-    print(f"所需保证金: {position_result.required_margin:.2f}")
-    print(f"风险金额: {position_result.risk_amount:.2f}")
-    print(f"风险比例: {position_result.risk_pct_of_capital:.2%}")
-    print(f"原因: {position_result.calculation_reason}")
-    
-    print("\n4. 测试移动止损:")
-    entry_price = 4000.0
-    current_price = 4200.0
-    extreme_price = 4300.0
-    
-    trailing_stop = risk_manager.calculate_trailing_stop(
-        entry_price, current_price, extreme_price, PositionSide.LONG
-    )
-    print(f"进场价: {entry_price}, 当前价: {current_price}, 极值: {extreme_price}")
-    print(f"移动止损价: {trailing_stop:.2f}")
-    
-    print("\n5. 测试风险参数验证:")
-    validation = risk_manager.validate_risk_parameters()
-    print(f"参数是否有效: {validation['is_valid']}")
-    if not validation['is_valid']:
-        print(f"问题: {validation['issues']}")
-    
-    print("\n风险管理器测试完成!")
+        return ExitType.NONE, "继续持仓"
 
-
+# === 测试模块 ===
 if __name__ == "__main__":
-    test_risk_manager()
+    print("开始测试 B1 风控管理器逻辑...\n")
+    
+    manager = StockRiskManager(tick_size=0.01, ticks_below=5)
+    
+    # 模拟场景：入场
+    entry_low_price = 19.50
+    entry_price = 20.00
+    stop_val = manager.get_initial_stop(entry_low_price)
+    
+    # 初始化持仓状态
+    my_status = RiskStatus(
+        entry_price=entry_price,
+        entry_low=entry_low_price,
+        stop_price=stop_val
+    )
+    
+    print(f"入场价: {entry_price}, 入场K最低价: {entry_low_price}")
+    print(f"设定硬止损位: {stop_val:.2f} (下方5个价位)")
+
+    # 模拟数据流
+    test_days = [
+        # 第1天：微涨
+        {'close': 20.10, 'open': 20.00, 'high': 20.20, 'low': 19.90, 'bbi': 19.80, 'change_pct': 0.5},
+        # 第2天：大涨（触发止盈一半）
+        {'close': 21.20, 'open': 20.20, 'high': 21.30, 'low': 20.10, 'bbi': 20.00, 'change_pct': 5.5},
+        # 第3天：回调但未破BBI
+        {'close': 20.80, 'open': 21.10, 'high': 21.20, 'low': 20.70, 'bbi': 20.20, 'change_pct': -1.8},
+        # 第4天：跌破BBI
+        {'close': 20.10, 'open': 20.80, 'high': 20.90, 'low': 20.00, 'bbi': 20.30, 'change_pct': -3.3},
+        # 第5天：再次收在BBI下方（触发离场）
+        {'close': 19.90, 'open': 20.10, 'high': 20.20, 'low': 19.80, 'bbi': 20.40, 'change_pct': -1.0},
+    ]
+
+    for i, day_data in enumerate(test_days):
+        action, reason = manager.evaluate_risk(day_data, my_status)
+        print(f"Day {i+1}: 价格={day_data['close']}, BBI={day_data['bbi']}, 判定={action.value}, 原因={reason}")
+        if action == ExitType.TAKE_PROFIT_ALL or action == ExitType.BBI_EXIT or action == ExitType.STOP_LOSS:
+            print(">>> 交易结束")
+            break

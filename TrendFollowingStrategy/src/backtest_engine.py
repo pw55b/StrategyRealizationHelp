@@ -1,303 +1,124 @@
 """
-MA20趋势跟踪策略 - Backtrader回测引擎（最终版）
-基于最终修复版本，统一命名为 BacktestEngine / MA20Strategy
+知行超级B1策略 - 回测引擎
+串联数据获取、处理、风控与可视化
 """
 
-import backtrader as bt
 import pandas as pd
 import logging
-from typing import Dict, Any
-
 from config import get_config, get_instrument_config
-from src.signal_generator import SignalGenerator
-from src.risk_manager import RiskManager, PositionSide
+from src.data_fetcher_b1 import DataFetcher
+from src.data_processor import DataProcessor
+# 假设你已经有了这些类，如果没有，我们可以接下来写
+# from src.signal_generator import SignalGenerator 
+# from src.risk_manager import RiskManager
+from src.performance_analyzer import PerformanceVisualizer
 
 logger = logging.getLogger(__name__)
 
-
-class MA20Strategy(bt.Strategy):
-    params = (
-        ('ma_period', 20),
-        ('max_loss_pct', 0.06),
-        ('force_stop_pct', 0.03),
-        ('risk_per_trade', 0.02),
-        ('symbol', 'RB0'),
-        ('commission', 0.0003),
-        ('margin_rate', 0.10),
-        ('contract_multiplier', 10),
-        ('slippage', 0.001),
-        ('printlog', True),
-    )
-
-    def __init__(self):
-        self.ma20 = bt.indicators.SimpleMovingAverage(self.data.close, period=self.p.ma_period)
-        self.signal_generator = SignalGenerator(ma_period=self.p.ma_period)
-        self.risk_manager = RiskManager()
-
-        self.order = None
-        self.entry_price = None
-        self.stop_price = None
-        self.position_size = None
-        self.position_side = PositionSide.NONE
-        self.prev_extreme = None
-        self.extreme_price = None
-        self.trades = []
-        self.signals = []
-        self.stop_moved_to_breakeven = False
-        logger.info(f"MA20策略初始化完成，周期: {self.p.ma_period}")
-
-    def next(self):
-        if len(self.data) > 1:
-            self.prev_extreme = {'high': self.data.high[-1], 'low': self.data.low[-1]}
-        if self.order:
-            return
-        if self.position:
-            self._check_exit_conditions()
-        else:
-            self._check_entry_conditions()
-
-    def _check_entry_conditions(self):
-        current_price = self.data.close[0]
-        current_open = self.data.open[0]
-        ma_value = self.ma20[0]
-        if len(self.data) < self.p.ma_period + 1:
-            return
-        if current_price > ma_value and current_price > current_open:
-            if self.prev_extreme:
-                self._enter_long_position()
-        elif current_price < ma_value and current_price < current_open:
-            if self.prev_extreme:
-                self._enter_short_position()
-
-    def _enter_long_position(self):
-        stop_result = self.risk_manager.calculate_stop_loss(
-            entry_price=self.data.close[0],
-            prev_extreme=self.prev_extreme['low'],
-            direction=PositionSide.LONG
-        )
-        capital = self.broker.getvalue()
-        position_result = self.risk_manager.calculate_position_size(
-            capital=capital,
-            entry_price=self.data.close[0],
-            stop_price=stop_result.stop_price,
-            margin_rate=self.p.margin_rate,
-            contract_multiplier=self.p.contract_multiplier
-        )
-        size = int(position_result.position_size)
-        if size <= 0:
-            return
-        self.entry_price = self.data.close[0]
-        self.stop_price = stop_result.stop_price
-        self.position_size = size
-        self.position_side = PositionSide.LONG
-        self.order = self.buy(size=size)
-        self.stop_moved_to_breakeven = False
-        logger.info(f"开多: 价{self.entry_price:.2f} 手{size} 止损{self.stop_price:.2f}")
-
-    def _enter_short_position(self):
-        stop_result = self.risk_manager.calculate_stop_loss(
-            entry_price=self.data.close[0],
-            prev_extreme=self.prev_extreme['high'],
-            direction=PositionSide.SHORT
-        )
-        capital = self.broker.getvalue()
-        position_result = self.risk_manager.calculate_position_size(
-            capital=capital,
-            entry_price=self.data.close[0],
-            stop_price=stop_result.stop_price,
-            margin_rate=self.p.margin_rate,
-            contract_multiplier=self.p.contract_multiplier
-        )
-        size = int(position_result.position_size)
-        if size <= 0:
-            return
-        self.entry_price = self.data.close[0]
-        self.stop_price = stop_result.stop_price
-        self.position_size = size
-        self.position_side = PositionSide.SHORT
-        self.order = self.sell(size=size)
-        self.stop_moved_to_breakeven = False
-        logger.info(f"开空: 价{self.entry_price:.2f} 手{size} 止损{self.stop_price:.2f}")
-
-    def _check_exit_conditions(self):
-        current_price = self.data.close[0]
-        current_open = self.data.open[0]
-        ma_value = self.ma20[0]
-
-        if self.position_side == PositionSide.LONG:
-            if current_price > self.entry_price and not self.stop_moved_to_breakeven:
-                self.stop_price = self.entry_price
-                self.stop_moved_to_breakeven = True
-            if current_price < ma_value and current_price < current_open:
-                self.close()
-                logger.info("多单止盈/反转平仓")
-        elif self.position_side == PositionSide.SHORT:
-            if current_price < self.entry_price and not self.stop_moved_to_breakeven:
-                self.stop_price = self.entry_price
-                self.stop_moved_to_breakeven = True
-            if current_price > ma_value and current_price > current_open:
-                self.close()
-                logger.info("空单止盈/反转平仓")
-
-    def notify_order(self, order):
-        if order.status in [order.Completed, order.Canceled, order.Margin]:
-            self.order = None
-
-    def notify_trade(self, trade):
-        if trade.isclosed:
-            pnl = trade.pnl
-            date = self.data.datetime.date(0)
-            self.trades.append({
-                'date': pd.to_datetime(date),
-                'type': 'BUY' if pnl >= 0 else 'SELL',
-                'price': self.data.close[0],
-                'pnl': pnl
-            })
-
-    def log(self, txt, dt=None):
-        dt = dt or self.data.datetime.datetime(0)
-        if self.p.printlog:
-            logger.info(f'{dt.isoformat()} {txt}')
-
-    def stop(self):
-        self.log(f"策略结束，最终资产: {self.broker.getvalue():.2f}")
-
-
 class BacktestEngine:
-    def __init__(self, symbol: str = 'RB0'):
+    def __init__(self, symbol: str, start_date: str, end_date: str):
         self.symbol = symbol
-        self.config = get_config()
-        self.instrument_config = get_instrument_config(symbol)
-        self.cerebro = None
-        self.results = None
-        logger.info(f"回测引擎初始化完成，品种: {symbol}")
+        self.start_date = start_date
+        self.end_date = end_date
+        
+        # 1. 加载配置
+        self.base_cfg = get_config('base')
+        self.inst_cfg = get_instrument_config(symbol)
+        self.strat_cfg = get_config('strategy')
+        
+        # 2. 初始化组件
+        self.fetcher = DataFetcher(data_source=self.base_cfg['data_source'])
+        self.processor = DataProcessor()
+        self.visualizer = PerformanceVisualizer()
+        
+        # 交易状态记录
+        self.cash = self.base_cfg['initial_capital']
+        self.position = 0
+        self.trades = []
+        self.equity_curve = []
 
-    def prepare_data(self, df: pd.DataFrame) -> bt.feeds.PandasData:
-        df['date'] = pd.to_datetime(df['date'])
-        df = df.set_index('date').sort_index()
-        data = bt.feeds.PandasData(
-            dataname=df,
-            datetime=None,
-            open='open', high='high', low='low', close='close',
-            volume='volume', openinterest=-1
-        )
-        return data
+    def run(self):
+        logger.info(f">>> 开始回测: {self.symbol} ({self.start_date} 至 {self.end_date})")
 
-    def setup_cerebro(self, df: pd.DataFrame, initial_capital: float = 100000):
-        self.cerebro = bt.Cerebro()
-        data = self.prepare_data(df)
-        self.cerebro.adddata(data)
-        self.cerebro.addstrategy(
-            MA20Strategy,
-            ma_period=self.config['ma_period'],
-            max_loss_pct=self.config['max_loss_pct'],
-            force_stop_pct=self.config['force_stop_pct'],
-            risk_per_trade=self.config['backtest']['risk_per_trade'],
-            symbol=self.symbol,
-            **self.instrument_config
-        )
-        self.cerebro.broker.setcash(initial_capital)
-        self.cerebro.broker.setcommission(
-            commission=self.instrument_config['commission'],
-            margin=self.instrument_config['margin_rate'],
-            mult=self.instrument_config['contract_multiplier']
-        )
-        self.cerebro.broker.set_slippage_perc(perc=self.instrument_config['slippage'])
-        self._add_analyzers()
-
-    def _add_analyzers(self):
-        self.cerebro.addanalyzer(bt.analyzers.Returns, _name='returns')
-        self.cerebro.addanalyzer(bt.analyzers.SharpeRatio, _name='sharpe')
-        self.cerebro.addanalyzer(bt.analyzers.DrawDown, _name='drawdown')
-        self.cerebro.addanalyzer(bt.analyzers.TradeAnalyzer, _name='trades')
-        self.cerebro.addanalyzer(bt.analyzers.TimeReturn, _name='timereturn')
-        self.cerebro.addanalyzer(bt.analyzers.SQN, _name='sqn')
-
-    def run_backtest(self, df: pd.DataFrame, initial_capital: float = 100000) -> Dict[str, Any]:
-        self.setup_cerebro(df, initial_capital)
-        self.results = self.cerebro.run()
-        return self._extract_results()
-
-    def _extract_results(self) -> Dict[str, Any]:
-        if not self.results:
-            return {}
-        strat = self.results[0]
-        final_value = self.cerebro.broker.getvalue()
-        initial_capital = self.cerebro.broker.startingcash
-        total_return = (final_value - initial_capital) / initial_capital
-        returns_analyzer = strat.analyzers.returns.get_analysis()
-        sharpe_analyzer = strat.analyzers.sharpe.get_analysis()
-        drawdown_analyzer = strat.analyzers.drawdown.get_analysis()
-        trades_analyzer = strat.analyzers.trades.get_analysis()
-        total_trades = trades_analyzer.total.total
-        won_trades = trades_analyzer.won.total if hasattr(trades_analyzer.won, 'total') else 0
-        lost_trades = trades_analyzer.lost.total if hasattr(trades_analyzer.lost, 'total') else 0
-        win_rate = won_trades / total_trades if total_trades > 0 else 0
-        pnl_won = trades_analyzer.won.pnl.total if hasattr(trades_analyzer.won, 'pnl') else 0
-        pnl_lost = trades_analyzer.lost.pnl.total if hasattr(trades_analyzer.lost, 'pnl') else 0
-        profit_factor = abs(pnl_won / pnl_lost) if pnl_lost != 0 else float('inf')
-        return {
-            'basic_info': {
-                'symbol': self.symbol,
-                'initial_capital': initial_capital,
-                'final_value': final_value,
-                'total_return': total_return,
-                'total_trades': total_trades,
-            },
-            'return_metrics': {
-                'total_return_pct': total_return * 100,
-                'annual_return_pct': returns_analyzer.get('rnorm100', 0),
-                'avg_return_pct': returns_analyzer.get('ravg', 0) * 100,
-            },
-            'risk_metrics': {
-                'max_drawdown_pct': drawdown_analyzer.max.drawdown,
-                'max_drawdown_period': drawdown_analyzer.max.len,
-                'sharpe_ratio': sharpe_analyzer.get('sharperatio', 0),
-            },
-            'trade_metrics': {
-                'win_rate_pct': win_rate * 100,
-                'won_trades': won_trades,
-                'lost_trades': lost_trades,
-                'profit_factor': profit_factor,
-                'avg_win': trades_analyzer.won.pnl.average if hasattr(trades_analyzer.won, 'pnl') else 0,
-                'avg_loss': trades_analyzer.lost.pnl.average if hasattr(trades_analyzer.lost, 'pnl') else 0,
-            },
-            'strategy_data': {
-                'trades': strat.trades,
-                'signals': strat.signals,
-                'ma_values': list(strat.ma20.array),
-            }
-        }
-
-    def print_backtest_report(self, results: Dict[str, Any]):
-        if not results:
-            print("没有回测结果")
+        # --- A. 数据准备阶段 ---
+        raw_df = self.fetcher.fetch_data(self.symbol, self.start_date, self.end_date)
+        if raw_df is None or raw_df.empty:
+            logger.error("无法获取数据，回测终止。")
             return
-        basic = results['basic_info']
-        returns = results['return_metrics']
-        risk = results['risk_metrics']
-        trade = results['trade_metrics']
-        print("\n" + "="*50)
-        print("           回 测 报 告")
-        print("="*50)
-        print(f"品种: {basic['symbol']}")
-        print(f"初始资金: {basic['initial_capital']:,.2f} CNY")
-        print(f"最终资产: {basic['final_value']:,.2f} CNY")
-        print(f"总收益率: {basic['total_return']*100:+.2f}%")
-        print(f"总交易次数: {basic['total_trades']}")
-        print(f"\n收益指标:")
-        print(f"  年化收益率: {returns['annual_return_pct']:+.2f}%")
-        print(f"  平均收益率: {returns['avg_return_pct']:+.2f}%")
-        print(f"\n风险指标:")
-        print(f"  最大回撤: {risk['max_drawdown_pct']:+.2f}%")
-        print(f"  回撤期: {risk['max_drawdown_period']} 天")
-        print(f"  夏普比率: {risk['sharpe_ratio']:.2f}")
-        print(f"\n交易指标:")
-        print(f"  胜率: {trade['win_rate_pct']:.2f}%")
-        print(f"  盈利交易: {trade['won_trades']}")
-        print(f"  亏损交易: {trade['lost_trades']}")
-        print(f"  盈亏比: {trade['profit_factor']:.2f}")
-        print(f"  平均盈利: {trade['avg_win']:.2f}")
-        print(f"  平均亏损: {trade['avg_loss']:.2f}")
-        print("="*50)
+        
+        # 计算 BBI, KDJ, 缩量等 B1 指标
+        df = self.processor.prepare_b1_data(raw_df)
 
+        # --- B. 核心交易循环 (逐日模拟) ---
+        for i in range(1, len(df)):
+            curr_row = df.iloc[i]
+            prev_row = df.iloc[i-1]
+            date = curr_row['date']
+
+            if self.position == 0:
+                # --- 买入逻辑 (探测B1信号) ---
+                # 信号条件：J值超卖且极度缩量
+                if curr_row['j'] < self.strat_cfg['j_threshold'] and curr_row['is_low_vol']:
+                    # 确定买入量 (一手100股)
+                    can_buy_shares = (self.cash * self.base_cfg['max_position_pct']) // (curr_row['close'] * 100) * 100
+                    if can_buy_shares > 0:
+                        self.position = can_buy_shares
+                        entry_price = curr_row['close']
+                        self.cash -= self.position * entry_price * (1 + self.base_cfg['commission_rate'])
+                        
+                        self.trades.append({
+                            'entry_date': date,
+                            'entry_price': entry_price,
+                            'shares': self.position,
+                            'stop_loss': curr_row['low'] - (self.inst_cfg['tick_size'] * 3) # 只输一根K线
+                        })
+                        logger.info(f"[{date.date()}] B1信号买入: {entry_price}, 止损价: {self.trades[-1]['stop_loss']}")
+
+            else:
+                # --- 持仓风控逻辑 ---
+                last_trade = self.trades[-1]
+                
+                # 1. 止损触发：触及前一根K线低点
+                if curr_row['low'] < last_trade['stop_loss']:
+                    exit_reason = "止损离场"
+                    self._execute_sell(curr_row['close'], date, exit_reason)
+                
+                # 2. 离场触发：收盘有效跌破BBI线
+                elif curr_row['close'] < curr_row['bbi']:
+                    exit_reason = "破BBI线离场"
+                    self._execute_sell(curr_row['close'], date, exit_reason)
+
+            # 记录每日权益
+            daily_equity = self.cash + self.position * curr_row['close']
+            self.equity_curve.append({'date': date, 'equity': daily_equity})
+
+        # --- C. 结果展示阶段 ---
+        self._show_results(df)
+
+    def _execute_sell(self, price, date, reason):
+        sell_amount = self.position * price * (1 - self.base_cfg['commission_rate'] - self.base_cfg['tax_rate'])
+        self.cash += sell_amount
+        
+        self.trades[-1].update({
+            'exit_date': date,
+            'exit_price': price,
+            'pnl': sell_amount - (self.trades[-1]['shares'] * self.trades[-1]['entry_price']),
+            'reason': reason
+        })
+        logger.info(f"[{date.date()}] {reason} 卖出: {price}, 收益: {self.trades[-1]['pnl']:.2f}")
+        self.position = 0
+
+    def _show_results(self, df):
+        # 转换数据格式
+        equity_df = pd.DataFrame(self.equity_curve).set_index('date')['equity']
+        trades_df = pd.DataFrame([t for t in self.trades if 'exit_date' in t])
+        
+        # 调用可视化模块
+        self.visualizer.plot_kline_replay(df, trades_df)
+        self.visualizer.plot_equity_curve(equity_df)
+        logger.info(">>> 回测完成，报告已生成。")
+
+if __name__ == "__main__":
+    # 执行回测：以厦门钨业为例
+    engine = BacktestEngine('600549.SH', '2024-01-01', '2025-01-01')
+    engine.run()
