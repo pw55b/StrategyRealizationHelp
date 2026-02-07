@@ -67,10 +67,10 @@ class SuperB1Strategy:
 
     def backtest(self, data: pd.DataFrame) -> Dict[str, Any]:
             """
-            执行 B1 策略回测逻辑 (最终优化版)
-            功能：支持策略 vs 基准收益对比，采用先卖后买逻辑提升资金利用率
+            执行 B1 策略回测逻辑 (冷却期优化版)
+            优化：引入 last_exit_date，解决卖出后在同个信号区间内反复入场的问题
             """
-            # 1. 基础参数初始化 (统一使用 self.base_cfg)
+            # 1. 基础参数初始化
             initial_capital = self.base_cfg['initial_capital']
             capital = initial_capital
             position = 0
@@ -80,6 +80,9 @@ class SuperB1Strategy:
     
             j_limit = self.strat_cfg['j_threshold']
             first_price = data.iloc[0]['close']
+            
+            # --- 核心优化：记录上次离场日期 ---
+            last_exit_date = None 
             
             # 2. 核心交易循环
             for i in range(len(data)):
@@ -92,15 +95,14 @@ class SuperB1Strategy:
                     current_trade = trades[-1]
                     exit_reason = None
                     
-                    # 规则1：价格止损 (触碰进场K线低点则离场)
+                    # 规则1：价格止损
                     if row['low'] < current_trade['stop_loss']:
                         exit_reason = "止损(K线低点)"
-                    # 规则2：趋势离场 (收盘价跌破BBI线)
+                    # 规则2：趋势离场
                     elif close < row['bbi']:
                         exit_reason = "破BBI离场"
     
                     if exit_reason:
-                        # 股票卖出计算：考虑佣金 + 印花税
                         sell_fee = close * position * (self.base_cfg['commission_rate'] + self.base_cfg['tax_rate'])
                         capital += (close * position - sell_fee)
                         
@@ -111,13 +113,18 @@ class SuperB1Strategy:
                             'reason': exit_reason
                         })
                         logger.info(f"[{date.date()}] {exit_reason}卖出: {close:.2f}")
+                        
+                        # --- 核心优化：卖出时更新离场日期 ---
                         position = 0
+                        last_exit_date = date 
     
-                # --- B. 买入信号探测 (如果当前无仓位) ---
+                # --- B. 买入信号探测 (增加冷却期判断) ---
                 if position == 0:
-                    # 信号：J值超卖 且 极度缩量
-                    if row['j'] < j_limit and row['is_low_vol']:
-                        # 仓位计算：最大比例 / 收盘价，向下取整至100股的倍数
+                    # 优化判断：只有当前日期大于上次离场日期，才允许再次买入
+                    # 这样可以有效防止在同一个下跌/震荡波段内因J值持续低迷而反复开仓
+                    is_cooldown_over = (last_exit_date is None) or (date > last_exit_date)
+                    
+                    if row['j'] < j_limit and row['is_low_vol'] and is_cooldown_over:
                         max_buy = (capital * self.base_cfg.get('max_position_pct', 0.95)) // (close * 100) * 100
                         if max_buy > 0:
                             position = max_buy
@@ -130,14 +137,11 @@ class SuperB1Strategy:
                                 'size': position,
                                 'stop_loss': row['low'] - (self.inst_cfg['tick_size'] * 3)
                             })
-                            logger.info(f"[{date.date()}] B1买入信号: {close:.2f}, 止损位: {trades[-1]['stop_loss']:.2f}")
+                            logger.info(f"[{date.date()}] B1买入信号: {close:.2f}")
     
-                # --- C. 每日资产统计 (用于画净值曲线) ---
-                # 策略当前总资产
+                # --- C. 每日资产统计 ---
                 current_total = capital + (position * close)
                 equity_curve.append(current_total)
-                
-                # 基准（买入持有）当前资产
                 bench_total = initial_capital * (close / first_price)
                 benchmark_curve.append(bench_total)
     
